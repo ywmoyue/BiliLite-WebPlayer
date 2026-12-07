@@ -136,16 +136,19 @@ class MpegtsMediaPlayer {
   }
 
   getStats() {
+    const statistics = this.statisticsInfo || {};
+    const media = this.mediaInfo || {};
+    const speed = statistics.speed;
     return {
-      droppedFrames: this.statisticsInfo.droppedFrames,
-      decodedFrames: this.statisticsInfo.decodedFrames,
-      bpsAudio: this.statisticsInfo.bps_audio,
-      bpsVideo: this.statisticsInfo.bps_video,
-      speed: `${this.statisticsInfo.speed.toFixed(2)} KB/s`,
-      height: this.mediaInfo.height,
-      width: this.mediaInfo.width,
-      audioCodec: this.mediaInfo.audioCodec,
-      videoCodec: this.mediaInfo.videoCodec,
+      droppedFrames: statistics.droppedFrames,
+      decodedFrames: statistics.decodedFrames,
+      bpsAudio: statistics.bps_audio,
+      bpsVideo: statistics.bps_video,
+      speed: typeof speed === "number" ? `${speed.toFixed(2)} KB/s` : undefined,
+      height: media.height,
+      width: media.width,
+      audioCodec: media.audioCodec,
+      videoCodec: media.videoCodec,
     };
   }
 }

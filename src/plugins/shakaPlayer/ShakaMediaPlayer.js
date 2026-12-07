@@ -1,3 +1,5 @@
+import { emitEvent } from "../iframeEvents";
+
 class ShakaMediaPlayer {
   constructor(elementRef, mediaType, shakaPlayer, config) {
     this.elementRef = elementRef;
@@ -32,8 +34,28 @@ class ShakaMediaPlayer {
     try {
       await this.shakaPlayer.load(mediaData.url, null, mediaData.contentType);
       console.log(`The ${this.mediaType} has now been loaded!`);
+      // MSS/DASH 这类走 MSE 的清单，<video> 的 loadeddata 要等播放管线真正启动才会触发，
+      // 而宿主是收到 loaded 才去播放 —— 只等 loadeddata 会互相等死（状态机卡在 Loading）。
+      // 因此清单类型以 load() 完成作为就绪信号；loadeddata 仍然保留，触发后幂等补齐。
+      if (this.isManifestType(mediaData.contentType)) {
+        this.markLoaded();
+      }
     } catch (e) {
       this.onError(e);
+    }
+  }
+
+  isManifestType(contentType) {
+    return (
+      typeof contentType === "string" && /dash\+xml|mpegurl|manifest/i.test(contentType)
+    );
+  }
+
+  markLoaded() {
+    if (this.loaded) return;
+    this.loaded = true;
+    if (this.loadedCallback) {
+      this.loadedCallback();
     }
   }
 
@@ -58,10 +80,7 @@ class ShakaMediaPlayer {
   }
 
   handleLoadedData() {
-    this.loaded = true;
-    if (this.loadedCallback) {
-      this.loadedCallback();
-    }
+    this.markLoaded();
   }
 
   dispose() {
@@ -83,6 +102,16 @@ class ShakaMediaPlayer {
 
   onError(error) {
     console.error("Error code", error.code, "object", error);
+    // 把加载/播放错误上报给应用，便于应用侧回退到分离模式
+    try {
+      emitEvent("error", {
+        code: error?.code,
+        message: String(error?.message || error || "unknown"),
+        mediaType: this.mediaType,
+      });
+    } catch (ex) {
+      console.warn("emit error event failed", ex);
+    }
   }
 
   setCurrentTime(time) {

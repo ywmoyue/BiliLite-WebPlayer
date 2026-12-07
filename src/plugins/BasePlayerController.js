@@ -16,41 +16,69 @@ class BasePlayerController {
     this.reportStatsTimer = null;
   }
 
+  /**
+   * 当前实际承载播放的播放器：
+   * - 常规模式为 video 播放器；
+   * - 仅音频模式下 video 播放器未启用，实际播放的是 audio 播放器；
+   * - DASH(MPD) 模式下由 video 播放器独立承载音轨。
+   * 进度/时长/音量/统计/截图都必须以它为准，否则仅音频模式进度会恒为 0。
+   */
+  getActivePlayer() {
+    if (this.videoPlayer && this.videoPlayer.isEnabled) {
+      return this.videoPlayer;
+    }
+    return this.audioPlayer;
+  }
+
+  getCurrentTime() {
+    const player = this.getActivePlayer();
+    return player ? player.getCurrentTime() : 0;
+  }
+
+  getDuration() {
+    const player = this.getActivePlayer();
+    const element = player?.elementRef?.value;
+    const duration = element?.duration;
+    if (!duration || !isFinite(duration)) return 0;
+    return duration;
+  }
+
+  forEachEnabledPlayer(callback) {
+    for (const player of [this.videoPlayer, this.audioPlayer]) {
+      if (player && player.isEnabled) callback(player);
+    }
+  }
+
   play() {
     console.log("play");
-    this.videoPlayer.play();
-    this.audioPlayer.play();
+    this.forEachEnabledPlayer((player) => player.play());
     this.startReportStats();
   }
 
   pause() {
     console.log("pause");
-    this.videoPlayer.pause();
-    this.audioPlayer.pause();
+    this.forEachEnabledPlayer((player) => player.pause());
     this.stopReportStats();
   }
 
   seek(time) {
     console.log("seek", time);
-    this.videoPlayer.setCurrentTime(time);
-    this.audioPlayer.setCurrentTime(time);
+    this.forEachEnabledPlayer((player) => player.setCurrentTime(time));
   }
 
   setVolume(volume) {
     console.log("setVolume", volume);
-    this.videoPlayer.setVolume(volume);
-    this.audioPlayer.setVolume(volume);
+    this.forEachEnabledPlayer((player) => player.setVolume(volume));
   }
 
   getVolume() {
-    console.log("getVolume");
-    return this.audioPlayer.getVolume();
+    const player = this.getActivePlayer();
+    return player ? player.getVolume() : 1;
   }
 
   setPlaybackRate(rate) {
     console.log("setPlaybackRate", rate);
-    this.videoPlayer.setPlaybackRate(rate);
-    this.audioPlayer.setPlaybackRate(rate);
+    this.forEachEnabledPlayer((player) => player.setPlaybackRate(rate));
   }
 
   checkAVSync() {
@@ -58,8 +86,13 @@ class BasePlayerController {
   }
 
   reportStats() {
-    const stats = this.videoPlayer.getStats();
-    emitEvent("stats", stats);
+    const player = this.getActivePlayer();
+    if (!player) return;
+    try {
+      emitEvent("stats", player.getStats());
+    } catch (ex) {
+      console.warn("reportStats error", ex);
+    }
   }
 
   startReportStats() {
@@ -160,6 +193,12 @@ class BasePlayerController {
 
   capture() {
     console.log("capture");
+    // 仅音频模式下没有可截取的画面，直接回空数据（应用侧会提示截图失败）
+    if (!this.videoPlayer || !this.videoPlayer.isEnabled) {
+      console.warn("capture skipped: video player is disabled");
+      emitEvent("captureImageData", { imageData: "" });
+      return;
+    }
     const videoElement = this.videoPlayer.elementRef.value;
 
     if (!videoElement) {

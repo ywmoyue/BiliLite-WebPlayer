@@ -1,5 +1,6 @@
 <template>
   <video
+    v-show="!isAudioOnly"
     ref="videoElement"
     id="videoElement"
     width="100%"
@@ -14,7 +15,9 @@
     id="audioElement"
     width="0"
     height="0"
+    @timeupdate="onTimeupdate"
     @volumechange="onVolumechange"
+    @ended="onEnded"
   ></video>
 </template>
 
@@ -25,12 +28,18 @@ import { emitEvent } from "../plugins/iframeEvents";
 import MpegtsMediaPlayer from "../plugins/mpegts/MpegtsMediaPlayer";
 import MpegtsPlayerController from "../plugins/mpegts/MpegtsPlayerController";
 import AVSyncManager from "../plugins/AVSyncManager";
+import { installConsoleForward } from "../plugins/consoleForward";
+
+// 尽早安装：这样才能捕获 initApp 里（如 playData 解码）抛出的未捕获异常
+installConsoleForward();
 
 const viewName = "MpegtsPlayerView";
 console.log(viewName);
 const videoElement = ref(null);
 const audioElement = ref(null);
 const players = {};
+// 仅音频：不显示画面（直播为复用流，只切换画面显示，不重连）
+const isAudioOnly = ref(false);
 
 let playerController = null;
 
@@ -47,18 +56,30 @@ const getPlayDataFromQuery = () => {
   return parseData;
 };
 
-const onTimeupdate = (e) => {
-  emitEvent("positionChanged", videoElement.value.currentTime);
-  playerController?.checkAVSync();
+// 只处理当前实际播放元素的进度/结束事件，避免双元素重复上报
+const isActiveElement = (event) => {
+  const activePlayer = playerController?.getActivePlayer();
+  const activeElement = activePlayer?.elementRef?.value;
+  return !activeElement || activeElement === event?.target;
 };
 
-const onEnded = () => {
+const onTimeupdate = (e) => {
+  if (!playerController || !isActiveElement(e)) return;
+  emitEvent("positionChanged", playerController.getCurrentTime());
+  playerController.checkAVSync();
+};
+
+const onEnded = (e) => {
+  if (!isActiveElement(e)) return;
   emitEvent("ended");
 };
 
 const onVolumechange = (e) => {
-  console.log("volumeChanged", audioElement.value.volume);
-  emitEvent("volumeChanged", audioElement.value.volume);
+  const volume = playerController
+    ? playerController.getVolume()
+    : audioElement.value.volume;
+  console.log("volumeChanged", volume);
+  emitEvent("volumeChanged", volume);
 };
 
 const initApp = async () => {
@@ -72,10 +93,19 @@ const initApp = async () => {
     audio: { url: "", contentType: "audio/mp3" },
   };
 
+  const queryData = getPlayDataFromQuery();
+  const audioOnly = queryData.audioOnly === true;
   const playData = {
-    video: { ...sample.video, ...getPlayDataFromQuery().video },
-    audio: { ...sample.audio, ...getPlayDataFromQuery().audio },
+    video: { ...sample.video, ...(queryData.video || {}) },
+    audio: { ...sample.audio, ...(queryData.audio || {}) },
   };
+
+  isAudioOnly.value = audioOnly;
+
+  if (audioOnly) {
+    // 仅音频：复用流（HLS/FLV）交给 audio 元素播放，video 元素不显示
+    playData.video.url = "";
+  }
 
   if (players.videoPlayer != null) {
     players.videoPlayer.dispose();
@@ -132,16 +162,16 @@ const initApp = async () => {
   window.togglePictureInPicture = () =>
     playerController.togglePictureInPicture();
   window.captureVideo = () => playerController.capture();
+  // 仅切换画面显示，不重建播放器（避免重连直播流）
+  window.setAudioOnly = (enabled) => {
+    isAudioOnly.value = !!enabled;
+  };
 
   let videoLoaded = false;
   let audioLoaded = false;
   const checkLoaded = () => {
     if (videoLoaded && audioLoaded) {
-      const duration =
-        videoElement.value.duration === Infinity
-          ? 0
-          : videoElement.value.duration;
-      emitEvent("loaded", { duration });
+      emitEvent("loaded", { duration: playerController.getDuration() });
     }
   };
 
