@@ -6,6 +6,8 @@ class BasePlayerController {
     this.videoPlayer = videoPlayer;
     this.audioPlayer = audioPlayer;
     this.avSyncManager = avSyncManager;
+    // 仅音频模式：video 被暂停并冻结，所有指令只下发给 audio
+    this.audioOnly = false;
     this.transformState = {
       scale: 1,
       translateX: 0,
@@ -19,11 +21,14 @@ class BasePlayerController {
   /**
    * 当前实际承载播放的播放器：
    * - 常规模式为 video 播放器；
-   * - 仅音频模式下 video 播放器未启用，实际播放的是 audio 播放器；
+   * - 仅音频模式（audioOnly）下为 audio 播放器，即使 video 播放器仍然 enable 也不再用它；
    * - DASH(MPD) 模式下由 video 播放器独立承载音轨。
    * 进度/时长/音量/统计/截图都必须以它为准，否则仅音频模式进度会恒为 0。
    */
   getActivePlayer() {
+    if (this.audioOnly && this.audioPlayer && this.audioPlayer.isEnabled) {
+      return this.audioPlayer;
+    }
     if (this.videoPlayer && this.videoPlayer.isEnabled) {
       return this.videoPlayer;
     }
@@ -43,10 +48,23 @@ class BasePlayerController {
     return duration;
   }
 
-  forEachEnabledPlayer(callback) {
-    for (const player of [this.videoPlayer, this.audioPlayer]) {
-      if (player && player.isEnabled) callback(player);
+  /**
+   * 指令目标：仅音频模式下只作用于 audio（video 已冻结，不再下发任何指令）；
+   * 其他模式下作用于所有已启用的播放器。
+   */
+  getControlTargets() {
+    if (this.audioOnly) {
+      return this.audioPlayer && this.audioPlayer.isEnabled
+        ? [this.audioPlayer]
+        : [];
     }
+    return [this.videoPlayer, this.audioPlayer].filter(
+      (player) => player && player.isEnabled
+    );
+  }
+
+  forEachEnabledPlayer(callback) {
+    this.getControlTargets().forEach(callback);
   }
 
   play() {
@@ -82,6 +100,8 @@ class BasePlayerController {
   }
 
   checkAVSync() {
+    // 仅音频模式下 video 是冻结的，不能再拿它去对齐音频
+    if (this.audioOnly) return;
     this.avSyncManager.checkSync();
   }
 
@@ -193,9 +213,9 @@ class BasePlayerController {
 
   capture() {
     console.log("capture");
-    // 仅音频模式下没有可截取的画面，直接回空数据（应用侧会提示截图失败）
-    if (!this.videoPlayer || !this.videoPlayer.isEnabled) {
-      console.warn("capture skipped: video player is disabled");
+    // 仅音频模式 / video 播放器未启用时没有可截取的画面，直接回空数据（应用侧会提示截图失败）
+    if (this.audioOnly || !this.videoPlayer || !this.videoPlayer.isEnabled) {
+      console.warn("capture skipped: video is not active");
       emitEvent("captureImageData", { imageData: "" });
       return;
     }

@@ -42,12 +42,12 @@ console.log(viewName);
 const videoElement = ref(null);
 const audioElement = ref(null);
 const players = {};
-// 仅音频：不显示画面，实际播放交给 audio 元素（点播时 video 播放器不再加载视频流）
+// 仅音频：不显示画面，播放交给 audio 元素；video 被暂停并冻结，切回前不再对它下发任何指令
 const isAudioOnly = ref(false);
 let dashObjectUrl = null;
 let isEnded = false;
-
 let playerController = null;
+let currentPlayData = null;
 
 // 宿主尺寸变化（如高度从 0 恢复、铺满、全屏）后重建画面层，规避 WebView2 偶发黑屏
 let resizeNudgeTimer = null;
@@ -68,15 +68,18 @@ window.addEventListener("resize", () => {
 document.addEventListener("visibilitychange", function () {
   if (document.visibilityState === "visible") {
     console.log("页面恢复前台");
-    // 如果存在音视频两个播放器，则将视频进度设置为音频进度
-    if (
-      players.videoPlayer &&
-      players.audioPlayer &&
-      players.videoPlayer.isEnabled &&
-      players.audioPlayer.isEnabled
-    ) {
-      const audioTime = players.audioPlayer.getCurrentTime();
-      players.videoPlayer.setCurrentTime(audioTime);
+    // 仅音频模式下视频被冻结，不要动它
+    if (!isAudioOnly.value) {
+      // 如果存在音视频两个播放器，则将视频进度设置为音频进度
+      if (
+        players.videoPlayer &&
+        players.audioPlayer &&
+        players.videoPlayer.isEnabled &&
+        players.audioPlayer.isEnabled
+      ) {
+        const audioTime = players.audioPlayer.getCurrentTime();
+        players.videoPlayer.setCurrentTime(audioTime);
+      }
     }
     // 恢复音视频进度同步计时器
     if (playerController) {
@@ -131,6 +134,130 @@ const onVolumechange = (e) => {
   emitEvent("volumeChanged", volume);
 };
 
+// ---------- 播放器装载：支持运行时在 video / audio 之间切换，不重新导航页面 ----------
+
+let initialLoadedEmitted = false;
+let videoLoaded = false;
+let audioLoaded = false;
+
+const checkLoaded = () => {
+  if (initialLoadedEmitted || !videoLoaded || !audioLoaded) return;
+  initialLoadedEmitted = true;
+  emitEvent("loaded", { duration: playerController.getDuration() });
+  playerController.reportStats();
+};
+
+const onVideoLoaded = () => {
+  videoLoaded = true;
+  checkLoaded();
+};
+
+const onAudioLoaded = () => {
+  audioLoaded = true;
+  checkLoaded();
+};
+
+// 视频侧：DASH 模式装生成的 MPD，否则装直链
+const loadVideoSide = async () => {
+  const mediaData = currentPlayData?.hasManifest
+    ? { url: currentPlayData.dashUrl, contentType: "application/dash+xml" }
+    : currentPlayData?.video;
+  if (!mediaData || !mediaData.url) {
+    players.videoPlayer.isEnabled = false;
+    onVideoLoaded();
+    return false;
+  }
+  await players.videoPlayer.init(mediaData, onVideoLoaded);
+  return players.videoPlayer.isEnabled;
+};
+
+// 音频侧：独立音轨直链（m4s/fMP4 等），分离模式与仅音频模式共用
+const loadAudioSide = async () => {
+  const mediaData = currentPlayData?.audio;
+  if (!mediaData || !mediaData.url) {
+    players.audioPlayer.isEnabled = false;
+    onAudioLoaded();
+    return false;
+  }
+  await players.audioPlayer.init(mediaData, onAudioLoaded);
+  return players.audioPlayer.isEnabled;
+};
+
+/**
+ * 运行时切换仅音频（不重新加载页面）：
+ * - 打开：暂停并冻结 video（之后控制器只对 audio 下发指令），音频交给 audio 元素并从当前进度续播；
+ * - 关闭：暂停 audio，视频侧按需懒加载（DASH 装 MPD、直链装 URL），从同一进度恢复画面。
+ * 没有独立音轨的场景（直播复用流）退化为只切换画面显示，避免重连。
+ */
+const applyAudioOnly = async (enabled) => {
+  if (!playerController || isAudioOnly.value === enabled) return;
+
+  const hasSeparateAudio = !!currentPlayData?.audio?.url;
+  if (!hasSeparateAudio) {
+    isAudioOnly.value = enabled;
+    console.log(enabled ? "仅音频：隐藏画面（无独立音轨）" : "恢复画面");
+    return;
+  }
+
+  const activePlayer = playerController.getActivePlayer();
+  const activeElement = activePlayer?.elementRef?.value;
+  const position = activePlayer ? activePlayer.getCurrentTime() : 0;
+  const wasPlaying = activeElement ? !activeElement.paused : false;
+  const volume = activePlayer ? activePlayer.getVolume() : 1;
+  const rate = activePlayer ? activePlayer.getPlaybackRate() : 1;
+
+  if (enabled) {
+    isAudioOnly.value = true;
+    playerController.audioOnly = true;
+    // 冻结视频：暂停后不再对 video 下发任何指令（控制器只作用于 audio）
+    players.videoPlayer?.pause();
+    nudgeVideoLayout(videoElement.value);
+
+    const audioReady = players.audioPlayer?.isEnabled || (await loadAudioSide());
+    if (!audioReady) {
+      console.warn("仅音频切换失败：音频装载失败");
+      isAudioOnly.value = false;
+      playerController.audioOnly = false;
+      return;
+    }
+
+    const audio = players.audioPlayer;
+    audio.setVolume(volume);
+    audio.setPlaybackRate(rate);
+    audio.setCurrentTime(position);
+    if (wasPlaying) audio.play();
+    console.log(`切换到仅音频 position=${position.toFixed(2)}`);
+    return;
+  }
+
+  const audioTime = players.audioPlayer?.isEnabled
+    ? players.audioPlayer.getCurrentTime()
+    : position;
+  isAudioOnly.value = false;
+  playerController.audioOnly = false;
+  players.audioPlayer?.pause();
+
+  const videoReady = players.videoPlayer?.isEnabled || (await loadVideoSide());
+  if (!videoReady) {
+    console.warn("切回视频失败：视频侧装载失败");
+    return;
+  }
+
+  const video = players.videoPlayer;
+  video.setVolume(volume);
+  video.setPlaybackRate(rate);
+  video.setCurrentTime(audioTime);
+  if (wasPlaying) video.play();
+
+  // 分离模式下 audio 也回到同一进度并恢复；DASH 模式音轨在 video 里，audio 保持暂停
+  if (players.audioPlayer?.isEnabled) {
+    players.audioPlayer.setCurrentTime(audioTime);
+    players.audioPlayer.setPlaybackRate(rate);
+    if (wasPlaying) players.audioPlayer.play();
+  }
+  console.log(`切换到视频模式 position=${audioTime.toFixed(2)}`);
+};
+
 const initApp = async () => {
   shaka.polyfill.installAll();
   if (!shaka.Player.isBrowserSupported()) {
@@ -140,7 +267,7 @@ const initApp = async () => {
 
   const sample = {
     video: { url: "", contentType: "video/mp4" },
-    audio: { url: "", contentType: "audio/mp3" },
+    audio: { url: "", contentType: "audio/mp4" },
   };
 
   const queryData = getPlayDataFromQuery();
@@ -151,45 +278,38 @@ const initApp = async () => {
     audio: { ...sample.audio, ...(queryData.audio || {}) },
   };
 
-  isAudioOnly.value = audioOnly;
-
   if (dashObjectUrl) {
     URL.revokeObjectURL(dashObjectUrl);
     dashObjectUrl = null;
   }
 
   if (dashManifest) {
-    // Dash 模式：单个 shaka 实例播放生成的静态 MPD，音轨在 MPD 内，audio 路不再单独加载
+    // Dash 模式：单个 shaka 实例播放生成的静态 MPD。
+    // 音频地址仍然保留在 playData 里，切到仅音频时把音轨交给 audio 元素，不必重新导航页面。
     dashObjectUrl = URL.createObjectURL(
       new Blob([dashManifest], { type: "application/dash+xml" })
     );
-    playData.video.url = dashObjectUrl;
-    playData.video.contentType = "application/dash+xml";
-    playData.audio.url = "";
-  } else if (audioOnly) {
-    // 仅音频：不加载视频流，音频交给 audio 元素（src= 原生播放，无需 CORS）
-    playData.video.url = "";
   }
+
+  currentPlayData = {
+    video: playData.video,
+    audio: playData.audio,
+    hasManifest: !!dashManifest,
+    dashUrl: dashObjectUrl,
+  };
 
   const playerConfig = {
     streaming: { bufferingGoal: 30 },
   };
 
-  if (players.videoPlayer != null) {
-    players.videoPlayer.dispose();
-    players.videoPlayer = null;
-  }
-  if (players.audioPlayer != null) {
-    players.audioPlayer.dispose();
-    players.audioPlayer = null;
-  }
+  players.videoPlayer?.dispose();
+  players.audioPlayer?.dispose();
   players.videoPlayer = new ShakaMediaPlayer(
     videoElement,
     "video",
     new shaka.Player(),
     playerConfig
   );
-
   players.audioPlayer = new ShakaMediaPlayer(
     audioElement,
     "audio",
@@ -206,7 +326,12 @@ const initApp = async () => {
     players.audioPlayer,
     avSyncManager
   );
+  playerController.audioOnly = audioOnly;
+  isAudioOnly.value = audioOnly;
   isEnded = false;
+  initialLoadedEmitted = false;
+  videoLoaded = false;
+  audioLoaded = false;
 
   // 打开日志转发时输出媒体元素的时间轴快照（排查卡住/进度异常）
   attachPlayerDiagnostics(videoElement.value, "video");
@@ -245,34 +370,30 @@ const initApp = async () => {
   window.togglePictureInPicture = () =>
     playerController.togglePictureInPicture();
   window.captureVideo = () => playerController.capture();
-  // 仅切换画面显示，不重建播放器（直播切换仅音频用，避免重连直播流）
+  // 宿主切换仅音频：运行时切换，不重新加载页面（视频会被暂停并冻结）
   window.setAudioOnly = (enabled) => {
-    isAudioOnly.value = !!enabled;
+    applyAudioOnly(!!enabled).catch((ex) =>
+      console.warn("setAudioOnly failed", ex)
+    );
   };
 
-  let videoLoaded = false;
-  let audioLoaded = false;
-
-  const checkLoaded = () => {
-    if (videoLoaded && audioLoaded) {
-      emitEvent("loaded", { duration: playerController.getDuration() });
-      playerController.reportStats();
-    }
-  };
-
-  await Promise.all([
-    players.videoPlayer.init(playData.video, () => {
-      videoLoaded = true;
-      checkLoaded();
-    }),
-    players.audioPlayer.init(playData.audio, () => {
-      audioLoaded = true;
-      checkLoaded();
-    }),
-  ]);
+  // 首次装载：仅音频起播时完全不加载视频流
+  if (audioOnly) {
+    players.videoPlayer.isEnabled = false;
+    onVideoLoaded();
+    await loadAudioSide();
+  } else if (currentPlayData.hasManifest) {
+    // Dash 模式：音轨在 MPD 内，audio 侧暂不加载（切仅音频时再懒加载）
+    players.audioPlayer.isEnabled = false;
+    onAudioLoaded();
+    await loadVideoSide();
+  } else {
+    await Promise.all([loadVideoSide(), loadAudioSide()]);
+  }
 
   // If both are disabled (no URLs), still emit loaded
   if (!players.videoPlayer.isEnabled && !players.audioPlayer.isEnabled) {
+    initialLoadedEmitted = true;
     emitEvent("loaded", { duration: 0 });
   }
 };
