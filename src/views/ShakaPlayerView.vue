@@ -29,7 +29,7 @@ import ShakaMediaPlayer from "../plugins/shakaPlayer/ShakaMediaPlayer";
 import ShakaPlayerController from "../plugins/shakaPlayer/ShakaPlayerController";
 import AVSyncManager from "../plugins/AVSyncManager";
 import { installConsoleForward } from "../plugins/consoleForward";
-import { attachPlayerDiagnostics } from "../plugins/playerDiagnostics";
+import { attachPlayerDiagnostics, attachFrameWatchdog } from "../plugins/playerDiagnostics";
 import { nudgeVideoLayout } from "../plugins/commonUtils";
 
 window.shaka = shaka;
@@ -337,6 +337,9 @@ const initApp = async () => {
   attachPlayerDiagnostics(videoElement.value, "video");
   attachPlayerDiagnostics(audioElement.value, "audio");
 
+  // 帧呈现看门狗：播放推进却没有新帧输出（有声音黑屏）时自动重建视频层
+  attachFrameWatchdog(videoElement.value);
+
   // 起播后再重建一次视频画面层，规避 WebView2 偶发黑屏（有声音无画面）
   videoElement.value.addEventListener(
     "playing",
@@ -412,5 +415,7 @@ window.initApp = initApp;
   background: black;
   object-fit: contain;
   transition: transform 0.2s ease;
+  /* 提示浏览器把视频放进独立合成层：WebView2 里硬件覆盖层偶发丢画面（有声音黑屏） */
+  will-change: transform;
 }
 </style>
